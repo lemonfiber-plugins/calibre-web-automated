@@ -13,7 +13,7 @@ lemonfiber compiles that tree in. lemonfiber installs Calibre-Web-Automated with
 the adapter this repository holds, which speaks lemonfiber's `owner.claim` and
 `media.serve` contracts in front of Calibre-Web-Automated: a Rust crate built on
 the core's adapter kit, into the image
-`ghcr.io/lemonfiber/calibre-web-automated-adapter`, published from every commit
+`ghcr.io/lemonfiber-plugins/calibre-web-automated`, published from every commit
 on `main` and from each tag the release train cuts. It takes the administrator a
 fresh Calibre-Web-Automated signs in with its published name and password,
 renames it and gives it the password lemonfiber mints, reads what books it holds,
