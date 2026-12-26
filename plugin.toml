@@ -21,8 +21,10 @@ bind        = "lan"
 health      = { kind = "http", path = "/", timeout_s = 90 }
 criticality = "enhancing"
 memory_mib  = 300
-reaches     = "book metadata providers"
-asks_for    = "Reads covers and descriptions for the ebooks in your library when you ask it to."
+stand_ins   = { "api.github.com" = "stand-ins/api.github.com.json" }
+trusts      = "/etc/ssl/certs/ca-certificates.crt"
+reaches     = "book metadata providers, and GitHub, where its releases are listed"
+asks_for    = "Reads covers and descriptions for the ebooks in your library when you ask it to, and asks GitHub for its latest release each time it starts."
 takes_data  = true
 media_types = ["books"]
 user_mode   = "puid-env"

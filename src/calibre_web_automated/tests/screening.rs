@@ -27,6 +27,8 @@ fn book(id: &str, title: &str, poster: bool) -> Item {
             backdrop: false,
             plays: false,
         },
+        reference: None,
+        episode: None,
     }
 }
 

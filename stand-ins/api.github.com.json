@@ -1,0 +1,17 @@
+{
+  "port": 443,
+  "tls": true,
+  "headers": {},
+  "answers": [
+    {
+      "method": "GET",
+      "path": "/repos/crocodilestick/calibre-web-automated/releases/latest",
+      "status": 200,
+      "body": {
+        "tag_name": "v4.0.8",
+        "draft": false,
+        "prerelease": false
+      }
+    }
+  ]
+}
