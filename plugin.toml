@@ -18,7 +18,7 @@ digest      = "sha256:577e846f104fd21453ef306eefb4a95dd95b3b9ddd2463a15094449428
 tag         = "V3.1.4"
 port        = 8083
 bind        = "lan"
-health      = { kind = "http", path = "/", timeout_s = 90 }
+health      = { kind = "http", path = "/login", timeout_s = 90 }
 criticality = "enhancing"
 memory_mib  = 300
 stand_ins   = { "api.github.com" = "stand-ins/api.github.com.json" }
