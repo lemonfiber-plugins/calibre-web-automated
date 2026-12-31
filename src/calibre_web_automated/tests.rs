@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use lemonfiber_adapter_kit::credential::Account;
 use lemonfiber_ports::http::{Http, Method, Request, Response, Unreachable};
 use lemonfiber_ports::service::{
     Claim, Encrypting as _, Failure, Library as _, Owner, Ownership as _,
@@ -161,6 +162,16 @@ fn scripted(routes: Script) -> Arc<Scripted> {
     })
 }
 
+/// The list of accounts, which an administrator alone is let into.
+fn administering() -> (Method, &'static str, Option<&'static str>, Vec<Response>) {
+    (
+        Method::Get,
+        "/ajax/listusers",
+        None,
+        vec![page(r#"{"rows":[]}"#)],
+    )
+}
+
 /// A Calibre-Web-Automated that signs the minted administrator in, and answers the rest
 /// of `routes`.
 fn signing_in(mut routes: Script) -> Arc<Scripted> {
@@ -169,6 +180,7 @@ fn signing_in(mut routes: Script) -> Arc<Scripted> {
         1,
         (Method::Post, "/login", None, vec![signed_in_as("held")]),
     );
+    routes.push(administering());
     scripted(routes)
 }
 
@@ -176,8 +188,10 @@ fn calibre(http: &Arc<Scripted>) -> CalibreWebAutomated {
     CalibreWebAutomated::new(
         http.clone(),
         BASE,
-        Arc::new(USERNAME.to_owned()),
-        Arc::new(PASSWORD.to_owned()),
+        Arc::new(Account {
+            username: USERNAME.to_owned(),
+            password: PASSWORD.to_owned(),
+        }),
     )
 }
 
@@ -201,8 +215,8 @@ fn refused_saying(outcome: Result<impl std::fmt::Debug, Failure>, said: &str) ->
 
 struct Missing;
 
-impl lemonfiber_adapter_kit::credential::Holding for Missing {
-    fn key(&self) -> Result<String, String> {
+impl lemonfiber_adapter_kit::credential::AccountHolding for Missing {
+    fn account(&self) -> Result<Account, String> {
         Err("upstream.json could not be read: not found".to_owned())
     }
 }
@@ -366,26 +380,17 @@ async fn a_sign_in_page_it_cannot_sign_in_from_is_refused() {
 
 #[tokio::test]
 async fn an_administrator_it_does_not_hold_is_refused_before_anything_is_asked() {
-    let holdings: [(
-        Arc<dyn lemonfiber_adapter_kit::credential::Holding>,
-        Arc<dyn lemonfiber_adapter_kit::credential::Holding>,
-    ); 2] = [
-        (Arc::new(Missing), Arc::new(PASSWORD.to_owned())),
-        (Arc::new(USERNAME.to_owned()), Arc::new(Missing)),
-    ];
-    for (username, password) in holdings {
-        let http = scripted(Vec::new());
-        let calibre = CalibreWebAutomated::new(http.clone(), BASE, username, password);
-        assert!(refused_saying(
-            calibre.owner().await,
-            "holds no administrator"
-        ));
-        assert!(refused_saying(
-            calibre.rescan().await,
-            "holds no administrator"
-        ));
-        assert!(http.requests().is_empty());
-    }
+    let http = scripted(Vec::new());
+    let calibre = CalibreWebAutomated::new(http.clone(), BASE, Arc::new(Missing));
+    assert!(refused_saying(
+        calibre.owner().await,
+        "holds no administrator"
+    ));
+    assert!(refused_saying(
+        calibre.rescan().await,
+        "holds no administrator"
+    ));
+    assert!(http.requests().is_empty());
 }
 
 #[test]
@@ -417,27 +422,30 @@ async fn it_is_ours_where_the_minted_administrator_signs_in() {
 
 #[tokio::test]
 async fn asking_who_holds_it_again_signs_in_once_and_keeps_the_session() {
-    let http = signing_in(vec![(
-        Method::Get,
-        "/me",
-        None,
-        vec![page("<html></html>")],
-    )]);
+    let http = signing_in(Vec::new());
     let calibre = calibre(&http);
     for _ in 0..3 {
         assert_eq!(calibre.owner().await.ok(), Some(Owner::Ours));
     }
     assert_eq!(calibre.claim().await.ok(), Some(Claim::Held(Owner::Ours)));
     assert_eq!(http.sent_to(Method::Post, "/login").len(), 1);
-    assert_eq!(http.sent_to(Method::Get, "/me").len(), 3);
-    assert!(http.sent_to(Method::Get, "/me").iter().all(|one| one
-        .headers
-        .contains(&("Cookie".to_owned(), "session=held".to_owned()))));
+    assert_eq!(http.sent_to(Method::Get, "/ajax/listusers").len(), 4);
+    assert!(http
+        .sent_to(Method::Get, "/ajax/listusers")
+        .iter()
+        .all(|one| one
+            .headers
+            .contains(&("Cookie".to_owned(), "session=held".to_owned()))));
 }
 
 #[tokio::test]
 async fn a_held_session_it_sends_to_sign_in_is_opened_again_to_say_who_holds_it() {
-    let http = signing_in(vec![(Method::Get, "/me", None, vec![sent_to_sign_in()])]);
+    let http = signing_in(vec![(
+        Method::Get,
+        "/ajax/listusers",
+        None,
+        vec![page("{}"), sent_to_sign_in(), page("{}")],
+    )]);
     let calibre = calibre(&http);
     assert_eq!(calibre.owner().await.ok(), Some(Owner::Ours));
     assert_eq!(calibre.owner().await.ok(), Some(Owner::Ours));
@@ -446,7 +454,12 @@ async fn a_held_session_it_sends_to_sign_in_is_opened_again_to_say_who_holds_it(
 
 #[tokio::test]
 async fn a_held_session_it_cannot_check_is_refused_without_signing_in_again() {
-    let http = signing_in(vec![(Method::Get, "/me", None, vec![answer(500, &[], "")])]);
+    let http = signing_in(vec![(
+        Method::Get,
+        "/ajax/listusers",
+        None,
+        vec![page("{}"), answer(500, &[], "")],
+    )]);
     let calibre = calibre(&http);
     assert_eq!(calibre.owner().await.ok(), Some(Owner::Ours));
     assert!(refused_saying(calibre.owner().await, "HTTP 500"));
@@ -490,4 +503,51 @@ async fn it_serves_no_internal_tls_port_and_asks_nothing() {
         .serve_tls("/config/internal.p12", "pin")
         .await;
     assert!(matches!(outcome, Err(Failure::Unsupported { .. })));
+}
+
+/// Each account as the core hands it over: written into a directory's `upstream.json` and
+/// read back from there. A name with a space and quotes, and an email address, each with a
+/// password holding a space, quotes and letters outside ASCII.
+fn handed_over() -> Vec<(Account, lemonfiber_adapter_kit::credential::UpstreamAccount)> {
+    use lemonfiber_contract::adapter::{UPSTREAM_FILE, UPSTREAM_PASSWORD, UPSTREAM_USERNAME};
+    [r#"Jane "J" Doe"#, "jane.doe@example.org"]
+        .iter()
+        .enumerate()
+        .map(|(at, name)| {
+            let account = Account {
+                username: (*name).to_owned(),
+                password: r#"pä "ss":w/ørd '&=+!"#.to_owned(),
+            };
+            let directory = std::env::temp_dir().join(format!(
+                "calibre-web-automated-adapter-{}-{at}",
+                std::process::id()
+            ));
+            assert!(std::fs::create_dir_all(&directory).is_ok());
+            let written = serde_json::json!({
+                UPSTREAM_USERNAME: account.username,
+                UPSTREAM_PASSWORD: account.password,
+            });
+            assert!(std::fs::write(directory.join(UPSTREAM_FILE), written.to_string()).is_ok());
+            let held =
+                lemonfiber_adapter_kit::credential::UpstreamAccount::in_directory(&directory);
+            (account, held)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_account_is_presented_as_it_is_spelled() {
+    for (account, held) in handed_over() {
+        let http = signing_in(Vec::new());
+        let theirs = CalibreWebAutomated::new(http.clone(), BASE, Arc::new(held));
+        assert_eq!(theirs.owner().await.ok(), Some(Owner::Ours));
+        let signed = http.sent_to(Method::Post, "/login");
+        let fields = signed.first().map(form_of).unwrap_or_default();
+        for (name, value) in [
+            ("username", account.username),
+            ("password", account.password),
+        ] {
+            assert!(fields.contains(&(name.to_owned(), value)), "{name}");
+        }
+    }
 }

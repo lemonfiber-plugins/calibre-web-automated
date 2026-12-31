@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use lemonfiber_adapter_kit::credential::Holding;
+use lemonfiber_adapter_kit::credential::AccountHolding;
 use lemonfiber_adapter_kit::endpoint::{form_encoded, Endpoint};
 use lemonfiber_ports::http::{Fetched, Http, Method, Request, Response};
 use lemonfiber_ports::service::Failure;
@@ -38,13 +38,12 @@ const SIGNED_IN: u16 = 302;
 
 const NO_ADMIN: &str = "this adapter holds no administrator for Calibre-Web-Automated";
 
-/// A client for one Calibre-Web-Automated, signed in as the administrator `username` and
-/// `password` supply, holding the session it opened until Calibre-Web-Automated ends it.
+/// A client for one Calibre-Web-Automated, signed in as the administrator `account`
+/// supplies, holding the session it opened until Calibre-Web-Automated ends it.
 pub struct CalibreWebAutomated {
     http: Arc<dyn Http>,
     endpoint: Endpoint,
-    username: Arc<dyn Holding>,
-    password: Arc<dyn Holding>,
+    account: Arc<dyn AccountHolding>,
     session: Mutex<Option<String>>,
 }
 
@@ -58,19 +57,17 @@ struct Carried<'a> {
 
 impl CalibreWebAutomated {
     /// The Calibre-Web-Automated reached at `base` over `http`, signed in as the
-    /// administrator `username` and `password` supply.
+    /// administrator `account` supplies.
     #[must_use]
     pub fn new(
         http: Arc<dyn Http>,
         base: impl Into<String>,
-        username: Arc<dyn Holding>,
-        password: Arc<dyn Holding>,
+        account: Arc<dyn AccountHolding>,
     ) -> Self {
         Self {
             endpoint: Endpoint::new(Arc::clone(&http), base, SERVICE),
             http,
-            username,
-            password,
+            account,
             session: Mutex::new(None),
         }
     }
@@ -84,12 +81,10 @@ impl CalibreWebAutomated {
     }
 
     fn minted(&self) -> Result<(String, String), Failure> {
-        let held = |holding: &Arc<dyn Holding>| {
-            holding
-                .key()
-                .map_err(|why| self.endpoint.refused(&format!("{NO_ADMIN}: {why}")))
-        };
-        Ok((held(&self.username)?, held(&self.password)?))
+        self.account
+            .account()
+            .map(|account| (account.username, account.password))
+            .map_err(|why| self.endpoint.refused(&format!("{NO_ADMIN}: {why}")))
     }
 
     fn request(&self, method: Method, path: &str, carried: Carried<'_>) -> Request {
@@ -156,7 +151,17 @@ impl CalibreWebAutomated {
         if answer.is_success() || signed_out(&answer) {
             return Ok(None);
         }
-        Err(self.endpoint.refusal(&answer))
+        Err(self.unsaid(&answer))
+    }
+
+    /// What `response` amounts to, by its status alone: it answers a request that carried
+    /// the account, which what it says may repeat.
+    fn unsaid(&self, response: &Response) -> Failure {
+        self.endpoint.refusal(&Response {
+            status: response.status,
+            headers: Vec::new(),
+            body: String::new(),
+        })
     }
 
     fn keep(&self, session: String) {
