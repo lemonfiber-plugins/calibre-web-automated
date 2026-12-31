@@ -1,12 +1,10 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use lemonfiber_adapter_kit::credential::Account;
 use lemonfiber_ports::http::{Http, Method, Request, Response, Unreachable};
-use lemonfiber_ports::service::{
-    Claim, Encrypting as _, Failure, Library as _, Owner, Ownership as _,
-};
+use lemonfiber_ports::service::{Claim, Failure, Library as _, Owner, Ownership as _};
 
 use super::{session_in, CalibreWebAutomated};
 
@@ -213,6 +211,24 @@ fn refused_saying(outcome: Result<impl std::fmt::Debug, Failure>, said: &str) ->
     matches!(outcome, Err(Failure::Refused { detail, .. }) if detail.contains(said))
 }
 
+/// The minted administrator, with whichever password was handed over last.
+struct HandedOver(Mutex<&'static str>);
+
+impl HandedOver {
+    fn password(&self) -> MutexGuard<'_, &'static str> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl lemonfiber_adapter_kit::credential::AccountHolding for HandedOver {
+    fn account(&self) -> Result<Account, String> {
+        Ok(Account {
+            username: USERNAME.to_owned(),
+            password: (*self.password()).to_owned(),
+        })
+    }
+}
+
 struct Missing;
 
 impl lemonfiber_adapter_kit::credential::AccountHolding for Missing {
@@ -384,11 +400,11 @@ async fn an_administrator_it_does_not_hold_is_refused_before_anything_is_asked()
     let calibre = CalibreWebAutomated::new(http.clone(), BASE, Arc::new(Missing));
     assert!(refused_saying(
         calibre.owner().await,
-        "holds no administrator"
+        "the administrator lemonfiber keeps for Calibre-Web-Automated in upstream.json"
     ));
     assert!(refused_saying(
         calibre.rescan().await,
-        "holds no administrator"
+        "the administrator lemonfiber keeps for Calibre-Web-Automated in upstream.json"
     ));
     assert!(http.requests().is_empty());
 }
@@ -421,49 +437,46 @@ async fn it_is_ours_where_the_minted_administrator_signs_in() {
 }
 
 #[tokio::test]
-async fn asking_who_holds_it_again_signs_in_once_and_keeps_the_session() {
-    let http = signing_in(Vec::new());
-    let calibre = calibre(&http);
-    for _ in 0..3 {
-        assert_eq!(calibre.owner().await.ok(), Some(Owner::Ours));
-    }
-    assert_eq!(calibre.claim().await.ok(), Some(Claim::Held(Owner::Ours)));
-    assert_eq!(http.sent_to(Method::Post, "/login").len(), 1);
-    assert_eq!(http.sent_to(Method::Get, "/ajax/listusers").len(), 4);
-    assert!(http
-        .sent_to(Method::Get, "/ajax/listusers")
-        .iter()
-        .all(|one| one
-            .headers
-            .contains(&("Cookie".to_owned(), "session=held".to_owned()))));
-}
-
-#[tokio::test]
-async fn a_held_session_it_sends_to_sign_in_is_opened_again_to_say_who_holds_it() {
+async fn asking_who_holds_it_signs_in_each_time_and_keeps_the_session_for_what_follows() {
     let http = signing_in(vec![(
-        Method::Get,
-        "/ajax/listusers",
+        Method::Post,
+        "/cwa-library-refresh",
         None,
-        vec![page("{}"), sent_to_sign_in(), page("{}")],
+        vec![page("{}")],
     )]);
     let calibre = calibre(&http);
     assert_eq!(calibre.owner().await.ok(), Some(Owner::Ours));
-    assert_eq!(calibre.owner().await.ok(), Some(Owner::Ours));
+    assert_eq!(calibre.claim().await.ok(), Some(Claim::Held(Owner::Ours)));
+    assert!(calibre.rescan().await.is_ok());
     assert_eq!(http.sent_to(Method::Post, "/login").len(), 2);
 }
 
 #[tokio::test]
-async fn a_held_session_it_cannot_check_is_refused_without_signing_in_again() {
+async fn it_is_theirs_once_its_password_was_changed_whatever_the_session_held_still_opens() {
+    let http = scripted(vec![
+        (Method::Get, "/login", None, vec![login_page()]),
+        (
+            Method::Post,
+            "/login",
+            None,
+            vec![signed_in_as("held"), wrong_password()],
+        ),
+        administering(),
+    ]);
+    let calibre = calibre(&http);
+    assert_eq!(calibre.owner().await.ok(), Some(Owner::Ours));
+    assert_eq!(calibre.owner().await.ok(), Some(Owner::Theirs));
+}
+
+#[tokio::test]
+async fn a_session_it_cannot_check_is_refused() {
     let http = signing_in(vec![(
         Method::Get,
         "/ajax/listusers",
         None,
-        vec![page("{}"), answer(500, &[], "")],
+        vec![answer(500, &[], "")],
     )]);
-    let calibre = calibre(&http);
-    assert_eq!(calibre.owner().await.ok(), Some(Owner::Ours));
-    assert!(refused_saying(calibre.owner().await, "HTTP 500"));
-    assert_eq!(http.sent_to(Method::Post, "/login").len(), 1);
+    assert!(refused_saying(calibre(&http).owner().await, "HTTP 500"));
 }
 
 #[tokio::test]
@@ -497,12 +510,90 @@ async fn it_is_theirs_where_neither_signs_in() {
 }
 
 #[tokio::test]
-async fn it_serves_no_internal_tls_port_and_asks_nothing() {
-    let http = scripted(Vec::new());
-    let outcome = calibre(&http)
-        .serve_tls("/config/internal.p12", "pin")
-        .await;
-    assert!(matches!(outcome, Err(Failure::Unsupported { .. })));
+async fn a_session_answers_for_no_account_but_the_one_it_was_opened_for() {
+    let http = scripted(vec![
+        (Method::Get, "/login", None, vec![login_page()]),
+        (
+            Method::Post,
+            "/login",
+            Some(PASSWORD),
+            vec![signed_in_as("held")],
+        ),
+        (Method::Post, "/login", None, vec![wrong_password()]),
+        (Method::Post, "/cwa-library-refresh", None, vec![page("{}")]),
+        administering(),
+    ]);
+    let held = Arc::new(HandedOver(Mutex::new(PASSWORD)));
+    let calibre = CalibreWebAutomated::new(http.clone(), BASE, held.clone());
+    assert_eq!(calibre.owner().await.ok(), Some(Owner::Ours));
+    *held.password() = "a-wrong-password";
+    assert!(matches!(
+        calibre.rescan().await,
+        Err(Failure::Unauthorised { .. })
+    ));
+    assert_eq!(calibre.owner().await.ok(), Some(Owner::Theirs));
+}
+
+#[tokio::test]
+async fn an_account_it_refused_is_presented_again_only_once_it_was_away() {
+    let http = scripted(vec![
+        (Method::Get, "/login", None, vec![login_page()]),
+        (Method::Post, "/login", None, vec![wrong_password()]),
+    ]);
+    let calibre = calibre(&http);
+    for _ in 0..3 {
+        assert_eq!(calibre.owner().await.ok(), Some(Owner::Theirs));
+    }
+    assert_eq!(http.sent_to(Method::Post, "/login").len(), 2);
+    assert!(matches!(
+        calibre.rescan().await,
+        Err(Failure::Remembered { .. })
+    ));
+    calibre.signing.away();
+    assert_eq!(calibre.owner().await.ok(), Some(Owner::Theirs));
+    assert_eq!(http.sent_to(Method::Post, "/login").len(), 4);
+}
+
+#[tokio::test]
+async fn a_name_tried_too_often_is_left_alone_and_said_of_nobody() {
+    let http = scripted(vec![
+        (Method::Get, "/login", None, vec![login_page()]),
+        (
+            Method::Post,
+            "/login",
+            None,
+            vec![page(
+                r#"<div id="flash_danger" class="alert alert-danger">Please wait one minute before next login</div>"#,
+            )],
+        ),
+    ]);
+    let calibre = calibre(&http);
+    for _ in 0..2 {
+        assert!(matches!(
+            calibre.owner().await,
+            Err(Failure::Unavailable { .. })
+        ));
+    }
+    assert_eq!(http.sent_to(Method::Post, "/login").len(), 1);
+}
+
+#[tokio::test]
+async fn a_sign_in_page_that_says_nothing_of_the_account_is_no_refusal_of_it() {
+    let http = scripted(vec![
+        (Method::Get, "/login", None, vec![login_page()]),
+        (
+            Method::Post,
+            "/login",
+            None,
+            vec![page(
+                r#"<div class="alert alert-danger">Cannot activate LDAP authentication</div>"#,
+            )],
+        ),
+    ]);
+    assert!(refused_saying(
+        calibre(&http).owner().await,
+        "did not say whether it takes the account"
+    ));
 }
 
 /// Each account as the core hands it over: written into a directory's `upstream.json` and

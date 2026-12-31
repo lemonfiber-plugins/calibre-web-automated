@@ -296,7 +296,7 @@ async fn no_refusal_repeats_the_account_calibre_web_said_back() {
         (answer(400, &[], &echo), "HTTP 400"),
         (
             page(&format!(r#"<div class="alert alert-danger">{echo}</div>"#)),
-            "not repeated here",
+            "why is left out",
         ),
     ] {
         let claiming = scripted(published(

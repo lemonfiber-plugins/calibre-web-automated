@@ -3,6 +3,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use lemonfiber_adapter_kit::credential::Account;
+use lemonfiber_adapter_kit::testing::unborne;
 use lemonfiber_contract::adapter::{about_path, ready_path, About};
 use lemonfiber_fixtures::http::{Answer, Fake};
 use tower::ServiceExt as _;
@@ -58,7 +59,7 @@ fn kind_of(body: &[u8]) -> Option<serde_json::Value> {
 fn it_speaks_the_claim_and_the_media_server_contracts_and_names_the_release_its_recordings_were_taken_from(
 ) {
     let said = about();
-    assert_eq!(said.speaks, ["owner.claim@1", "media.serve@1"]);
+    assert_eq!(said.speaks, ["owner.claim@1.2", "media.serve@1.10"]);
     assert_eq!(said.upstream, UPSTREAM);
     assert_eq!(
         said.releases
@@ -111,56 +112,20 @@ async fn an_unreachable_calibre_web_automated_is_answered_as_not_answering() {
 }
 
 #[tokio::test]
-async fn what_calibre_web_automated_has_no_equivalent_for_and_whatever_names_a_member_is_answered_unsupported(
-) {
+async fn it_answers_every_operation_it_says_it_offers_and_no_other() {
+    assert_eq!(
+        unborne(&kit(a_key(), calibre(&Fake::silent())), &[]).await,
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn what_is_asked_for_a_member_is_answered_unsupported() {
     let key = a_key();
     for (operation, asked) in [
-        ("signed_in", r#"{"member":"m","device":"d"}"#),
         ("title", r#"{"member":"m","id":"i"}"#),
-        ("part_way", r#"{"member":"m","most":1}"#),
-        (
-            "progressed",
-            r#"{"member":"m","id":"i","how_far":{"position":1,"ended":false}}"#,
-        ),
-        ("sign_out", r#"{"device":"d"}"#),
-        ("approve_code", r#"{"member":"m","code":"000000"}"#),
         ("picture", r#"{"member":"m","id":"i","which":"poster"}"#),
         ("holdings", r#"{"member":"m","most":1}"#),
-        ("playing", r#"{"member":"m"}"#),
-        ("sessions", "{}"),
-        ("played", r#"{"since":0,"most":1}"#),
-        ("series_held", r#"{"most":1}"#),
-        ("refresh", r#"{"id":"i"}"#),
-        ("filed_as", r#"{"app":"a"}"#),
-        ("mint", r#"{"app":"a"}"#),
-        ("dated", r#"{"app":"a"}"#),
-        ("answers_to", r#"{"key":"k"}"#),
-        ("revoke", r#"{"key":"k"}"#),
-        ("astray", r#"{"app":"a"}"#),
-        ("account", r#"{"app":"a"}"#),
-        ("listed_as", "{}"),
-        ("known_proxies", "{}"),
-        ("trust_only", r#"{"address":"10.0.0.1"}"#),
-        ("allowed_origins", "{}"),
-        ("allow_only", r#"{"origin":"https://example.org"}"#),
-        ("restart", "{}"),
-        ("declared", "{}"),
-        (
-            "furnish",
-            r#"{"filed":[{"media_type":"books","folder":"/media"}]}"#,
-        ),
-        (
-            "allow_origins",
-            r#"{"origins":["https://example.org","https://console.example.org"]}"#,
-        ),
-        (
-            "events",
-            r#"{"address":"https://lemonfiber:8443/events","pin":"p","key":"k","every":60}"#,
-        ),
-        ("channels", r#"{"member":"m"}"#),
-        ("guide", r#"{"member":"m","hours":12}"#),
-        ("tune", r#"{"member":"m","channel":"c"}"#),
-        ("untune", r#"{"closes_by":"c"}"#),
     ] {
         let fake = Fake::silent();
         let (status, body) = answered_by(
@@ -178,36 +143,6 @@ async fn what_calibre_web_automated_has_no_equivalent_for_and_whatever_names_a_m
         );
         assert!(fake.requests().is_empty(), "{operation}");
     }
-}
-
-#[tokio::test]
-async fn who_claimed_it_is_unsupported_since_its_own_minted_administrator_did() {
-    let fake = Fake::silent();
-    let (_, body) = answered_by(
-        &fake,
-        "POST",
-        "/lemonfiber/owner.claim/v1/claimed_by",
-        Some(&a_key()),
-        "{}",
-    )
-    .await;
-    assert_eq!(kind_of(&body), Some(serde_json::json!("unsupported")));
-    assert!(fake.requests().is_empty());
-}
-
-#[tokio::test]
-async fn opting_its_account_out_is_unsupported_since_no_outside_service_holds_it() {
-    let fake = Fake::silent();
-    let (_, body) = answered_by(
-        &fake,
-        "POST",
-        "/lemonfiber/owner.claim/v1/opt_out",
-        Some(&a_key()),
-        "{}",
-    )
-    .await;
-    assert_eq!(kind_of(&body), Some(serde_json::json!("unsupported")));
-    assert!(fake.requests().is_empty());
 }
 
 #[tokio::test]

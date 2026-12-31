@@ -1,17 +1,22 @@
 //! Calibre-Web-Automated, the ebook library, asked through its own web application as the
 //! administrator lemonfiber minted for this adapter, signed in with a session.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
 
-use lemonfiber_adapter_kit::credential::AccountHolding;
+use lemonfiber_adapter_kit::credential::{Account, AccountHolding};
 use lemonfiber_adapter_kit::endpoint::{form_encoded, Endpoint};
+use lemonfiber_adapter_kit::guarding::own;
+use lemonfiber_adapter_kit::presented;
+use lemonfiber_adapter_kit::signing::{CountedBy, Held, Judged, Limits, Session, Signing};
 use lemonfiber_ports::http::{Fetched, Http, Method, Request, Response};
 use lemonfiber_ports::service::Failure;
 
 mod form;
-mod owning;
+pub(crate) mod owning;
 mod screening;
 mod serving;
+pub(crate) mod withholding;
 
 /// What every failure is blamed on.
 pub const SERVICE: &str = "calibre-web-automated";
@@ -36,7 +41,31 @@ const SIGN_IN_FORM: &str = "name=\"username\"";
 
 const SIGNED_IN: u16 = 302;
 
-const NO_ADMIN: &str = "this adapter holds no administrator for Calibre-Web-Automated";
+const TOO_OFTEN: u16 = 429;
+
+/// What its sign-in page says of an account it does not take.
+const WRONG: &str = "Wrong Username or Password";
+
+/// What its sign-in page says where a name was tried too often, whatever the password.
+const SHUT: &str = "Please wait one minute before next login";
+
+const NO_ADMIN: &str =
+    "this adapter could not read the administrator lemonfiber keeps for Calibre-Web-Automated in upstream.json";
+
+const UNTOLD: &str = "Calibre-Web-Automated did not say whether it takes the account it was handed";
+
+/// How often Calibre-Web-Automated is signed in to wrongly at most. It lets a name be tried three
+/// times a minute and forty times a day, from any address, and forgets each try of a name it signs
+/// in: most of them are left to the household.
+const LIMITS: Limits = Limits {
+    shuts_out_at: 10,
+    counted_by: CountedBy::Account,
+    counts_for: Some(Duration::from_secs(24 * 60 * 60)),
+    forgets_once_taken: true,
+    at_once: 1,
+    shut_for: Duration::from_secs(60),
+    rates: &[],
+};
 
 /// A client for one Calibre-Web-Automated, signed in as the administrator `account`
 /// supplies, holding the session it opened until Calibre-Web-Automated ends it.
@@ -44,7 +73,20 @@ pub struct CalibreWebAutomated {
     http: Arc<dyn Http>,
     endpoint: Endpoint,
     account: Arc<dyn AccountHolding>,
-    session: Mutex<Option<String>>,
+    signing: Signing,
+    session: Session<String>,
+}
+
+/// What presenting an account to Calibre-Web-Automated came to.
+enum Presented {
+    /// It signed the account in, on this session.
+    SignedIn(String),
+    /// It does not take the account.
+    Refused,
+    /// It takes nobody under that name for now, whatever the password.
+    Shut,
+    /// It said nothing of the account.
+    Untold,
 }
 
 /// What a request carries besides its method and path.
@@ -68,23 +110,29 @@ impl CalibreWebAutomated {
             endpoint: Endpoint::new(Arc::clone(&http), base, SERVICE),
             http,
             account,
-            session: Mutex::new(None),
+            signing: Signing::new(LIMITS),
+            session: Session::default(),
         }
     }
 
-    /// Whether Calibre-Web-Automated serves its sign-in page, which it serves to anybody.
+    /// Whether Calibre-Web-Automated serves its sign-in page, which it serves to anybody. Where it
+    /// does not answer, it may have been started again since, and an account it refused is presented
+    /// to it once more.
     pub async fn answers(&self) -> bool {
-        self.endpoint
+        let answer = self
+            .endpoint
             .send(&self.request(Method::Get, LOGIN, Carried::default()))
-            .await
-            .is_ok_and(|response| response.is_success())
+            .await;
+        if answer.is_err() {
+            self.signing.away();
+        }
+        answer.is_ok_and(|response| response.is_success())
     }
 
-    fn minted(&self) -> Result<(String, String), Failure> {
+    fn minted(&self) -> Result<Account, Failure> {
         self.account
             .account()
-            .map(|account| (account.username, account.password))
-            .map_err(|why| self.endpoint.refused(&format!("{NO_ADMIN}: {why}")))
+            .map_err(|_| self.endpoint.refused_itself(NO_ADMIN))
     }
 
     fn request(&self, method: Method, path: &str, carried: Carried<'_>) -> Request {
@@ -108,9 +156,8 @@ impl CalibreWebAutomated {
         }
     }
 
-    /// The session Calibre-Web-Automated opens for `name` and `password`, or nothing where
-    /// it does not sign them in.
-    async fn signed_in_as(&self, name: &str, password: &str) -> Result<Option<String>, Failure> {
+    /// What Calibre-Web-Automated makes of `account`, handed to it through its sign-in page.
+    async fn handing(&self, account: &Account) -> Result<Presented, Failure> {
         let page = self
             .endpoint
             .send(&self.request(Method::Get, LOGIN, Carried::default()))
@@ -118,24 +165,24 @@ impl CalibreWebAutomated {
         self.endpoint.expect_success(&page)?;
         let opened = session_in(&page.headers).ok_or_else(|| {
             self.endpoint
-                .refused("Calibre-Web-Automated opened no session to sign in with")
+                .refused_itself("Calibre-Web-Automated opened no session to sign in with")
         })?;
         let token = form::fields(&page.body, SIGN_IN_FORM)
             .and_then(|fields| form::value(&fields, CSRF))
             .ok_or_else(|| {
-                self.endpoint.refused(
+                self.endpoint.refused_itself(
                     "Calibre-Web-Automated's sign-in page carries no token to sign in with",
                 )
             })?;
         let asked = form_encoded(&[
             (CSRF, &token),
-            ("username", name),
-            ("password", password),
+            ("username", &account.username),
+            ("password", &account.password),
             ("next", "/"),
         ]);
         let answer = self
             .endpoint
-            .send(&self.request(
+            .hand(&self.request(
                 Method::Post,
                 LOGIN,
                 Carried {
@@ -145,47 +192,53 @@ impl CalibreWebAutomated {
                 },
             ))
             .await?;
-        if answer.status == SIGNED_IN && !signed_out(&answer) {
-            return Ok(Some(session_in(&answer.headers).unwrap_or(opened)));
+        if signed_out(&answer) {
+            return Ok(Presented::Refused);
         }
-        if answer.is_success() || signed_out(&answer) {
-            return Ok(None);
+        if answer.status == SIGNED_IN {
+            let session = session_in(&answer.headers).unwrap_or(opened);
+            return Ok(Presented::SignedIn(session));
         }
-        Err(self.unsaid(&answer))
-    }
-
-    /// What `response` amounts to, by its status alone: it answers a request that carried
-    /// the account, which what it says may repeat.
-    fn unsaid(&self, response: &Response) -> Failure {
-        self.endpoint.refusal(&Response {
-            status: response.status,
-            headers: Vec::new(),
-            body: String::new(),
+        if answer.status == TOO_OFTEN {
+            return Ok(Presented::Shut);
+        }
+        self.endpoint.expect_success(&answer)?;
+        Ok(match form::refusal(&answer.body).as_deref() {
+            Some(WRONG) => Presented::Refused,
+            Some(SHUT) => Presented::Shut,
+            _ => Presented::Untold,
         })
     }
 
-    fn keep(&self, session: String) {
-        if let Ok(mut held) = self.session.lock() {
-            held.replace(session);
+    /// The session Calibre-Web-Automated opens for `account`.
+    async fn signing_in(&self, account: &Account) -> Result<String, Failure> {
+        let presented = self
+            .signing
+            .presenting(&presenting(account), self.handing(account), judged)
+            .await
+            .map_err(|held| self.endpoint.held(held))??;
+        match presented {
+            Presented::SignedIn(session) => Ok(session),
+            Presented::Refused => Err(self.endpoint.unauthorised()),
+            Presented::Shut => Err(self.endpoint.held(Held::Shut)),
+            Presented::Untold => Err(self.endpoint.refused_itself(UNTOLD)),
         }
     }
 
-    async fn opened(&self) -> Result<String, Failure> {
-        let (name, password) = self.minted()?;
-        let session = self
-            .signed_in_as(&name, &password)
-            .await?
-            .ok_or_else(|| self.endpoint.unauthorised())?;
-        self.keep(session.clone());
-        Ok(session)
+    /// The session held for `account`, or a new one where that is `stale` or there is none.
+    async fn session_of(
+        &self,
+        account: &Account,
+        stale: Option<&String>,
+    ) -> Result<String, Failure> {
+        self.session
+            .open(&presenting(account), stale, self.signing_in(account))
+            .await
     }
 
-    async fn session(&self) -> Result<String, Failure> {
-        let held = self.session.lock().ok().and_then(|held| held.clone());
-        match held {
-            Some(session) => Ok(session),
-            None => self.opened().await,
-        }
+    /// The session of the administrator held now, as [`Self::session_of`].
+    async fn session(&self, stale: Option<&String>) -> Result<String, Failure> {
+        self.session_of(&self.minted()?, stale).await
     }
 
     async fn signed_in(
@@ -194,7 +247,7 @@ impl CalibreWebAutomated {
         path: &str,
         form: Option<String>,
     ) -> Result<Response, Failure> {
-        let session = self.session().await?;
+        let session = self.session(None).await?;
         let carried = |session| Carried {
             form: form.clone(),
             session: Some(session),
@@ -207,7 +260,7 @@ impl CalibreWebAutomated {
         if !signed_out(&response) {
             return Ok(response);
         }
-        let session = self.opened().await?;
+        let session = self.session(Some(&session)).await?;
         self.endpoint
             .send(&self.request(method, path, carried(&session)))
             .await
@@ -223,16 +276,17 @@ impl CalibreWebAutomated {
     }
 
     async fn fetched_signed_in(&self, path: &str, most: usize) -> Result<Fetched, Failure> {
-        let session = self.session().await?;
+        let session = self.session(None).await?;
         let fetched = self.fetched(path, &session, most).await?;
         if !fetched_signed_out(&fetched) {
             return Ok(fetched);
         }
-        let session = self.opened().await?;
+        let session = self.session(Some(&session)).await?;
         self.fetched(path, &session, most).await
     }
 
     async fn fetched(&self, path: &str, session: &str, most: usize) -> Result<Fetched, Failure> {
+        presented(session);
         let carried = Carried {
             session: Some(session),
             ..Carried::default()
@@ -245,11 +299,27 @@ impl CalibreWebAutomated {
             })
     }
 
-    fn unsupported(detail: &str) -> Failure {
+    fn unsupported(why: &'static str) -> Failure {
         Failure::Unsupported {
             service: SERVICE.to_owned(),
-            detail: detail.to_owned(),
+            detail: own(why),
+            behind: None,
         }
+    }
+}
+
+fn presenting(account: &Account) -> [&str; 2] {
+    [&account.username, &account.password]
+}
+
+/// What came of presenting an account says of it.
+fn judged(outcome: &Result<Presented, Failure>) -> Judged {
+    match outcome {
+        Ok(Presented::SignedIn(_)) => Judged::Taken,
+        Ok(Presented::Refused) => Judged::Refused,
+        Ok(Presented::Shut) => Judged::Shut,
+        Err(Failure::Unavailable { .. }) => Judged::Away,
+        Ok(Presented::Untold) | Err(_) => Judged::Nothing,
     }
 }
 

@@ -41,11 +41,26 @@ reaches     = ""
 asks_for    = "Nothing beyond this machine. It answers lemonfiber's owner.claim and media.serve contracts by calling Calibre-Web-Automated, beside it, as the administrator lemonfiber minted for it."
 config_path = "/config"
 listens     = 8080
-speaks      = ["owner.claim@1", "media.serve@1"]
+speaks      = ["owner.claim@1.2", "media.serve@1.10"]
 fronts      = "calibre-web-automated"
 provides    = ["media.serve"]
 media_types = ["books"]
 upstream    = { username = { secret = "admin-username" }, password = { secret = "admin-password" } }
+
+[service.offers."owner.claim@1"]
+operations = [
+  "claim",
+  "owner",
+]
+
+[service.offers."media.serve@1"]
+operations = [
+  "has_item",
+  "holdings",
+  "picture",
+  "rescan",
+  "title",
+]
 
 [[secret]]
 id     = "admin-username"

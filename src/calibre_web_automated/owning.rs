@@ -3,13 +3,16 @@
 //! it: claiming it renames that administrator and gives it the password lemonfiber minted.
 
 use async_trait::async_trait;
+use lemonfiber_adapter_kit::credential::Account;
 use lemonfiber_adapter_kit::endpoint::form_encoded;
+use lemonfiber_contract::capabilities::owner::claim;
+use lemonfiber_contract::Reasoned;
 use lemonfiber_ports::http::Method;
 use lemonfiber_ports::service::{Claim, Failure, Owner, Ownership, Unheld};
 use serde::Deserialize;
 
 use super::form::{self, Field};
-use super::{signed_out, CalibreWebAutomated, Carried, CSRF};
+use super::{presenting, signed_out, CalibreWebAutomated, Carried, CSRF};
 
 /// The administrator a fresh Calibre-Web-Automated is made with.
 pub(super) const PUBLISHED_NAME: &str = "admin";
@@ -17,8 +20,32 @@ pub(super) const PUBLISHED_NAME: &str = "admin";
 /// The password that administrator signs in with until somebody changes it.
 pub(super) const PUBLISHED_PASSWORD: &str = "admin123";
 
-/// What stands in for an answer that says the account back.
-const WITHHELD: &str = "its answer holds the account, so it is not repeated here";
+const NOT_TAKEN: &str = "Calibre-Web-Automated would not take the administrator lemonfiber minted";
+
+/// Each reason its profile page gives for changing nothing.
+const REASONS: &[&str] = &[
+    "Password doesn't comply with password validation rules",
+    "This username is already taken",
+    "Found an existing account for this Email address",
+    "An account already exists for this Email",
+    "Invalid Email address format",
+    "Email can't be empty and has to be a valid Email",
+];
+
+const NOT_SIGNED_IN: &str =
+    "Calibre-Web-Automated took the administrator lemonfiber minted and does not sign it in";
+
+/// Each operation of `owner.claim` this adapter refuses whatever is asked.
+pub(crate) const WITHHELD: &[Reasoned] = &[
+    Reasoned {
+        operation: claim::claimed_by::OPERATION,
+        why: CLAIMED_ITSELF,
+    },
+    Reasoned {
+        operation: claim::opt_out::OPERATION,
+        why: CLAIMED_ITSELF,
+    },
+];
 
 const NOT_ALLOWED: u16 = 403;
 
@@ -86,8 +113,17 @@ enum Standing {
 
 /// Whether this is the account the project publishes, which holds the part for nobody. Its
 /// name is told apart as Calibre-Web-Automated does, by no letter's case.
-fn known_to_all(name: &str, password: &str) -> bool {
-    name.trim().eq_ignore_ascii_case(PUBLISHED_NAME) && password == PUBLISHED_PASSWORD
+fn known_to_all(account: &Account) -> bool {
+    account.username.trim().eq_ignore_ascii_case(PUBLISHED_NAME)
+        && account.password == PUBLISHED_PASSWORD
+}
+
+/// The account the project publishes.
+fn known() -> Account {
+    Account {
+        username: PUBLISHED_NAME.to_owned(),
+        password: PUBLISHED_PASSWORD.to_owned(),
+    }
 }
 
 impl CalibreWebAutomated {
@@ -119,8 +155,9 @@ impl CalibreWebAutomated {
             .into_iter()
             .find(|user| user.name.eq_ignore_ascii_case(PUBLISHED_NAME))
             .ok_or_else(|| {
-                self.endpoint
-                    .refused("Calibre-Web-Automated holds no account under its published name")
+                self.endpoint.refused_itself(
+                    "Calibre-Web-Automated holds no account under its published name",
+                )
             })
     }
 
@@ -151,38 +188,39 @@ impl CalibreWebAutomated {
         Ok(Some(true))
     }
 
-    /// Who holds Calibre-Web-Automated, with the published administrator's session where
-    /// nobody does.
-    async fn standing(&self) -> Result<Standing, Failure> {
-        let held = self.session.lock().ok().and_then(|held| held.clone());
-        if let Some(session) = held {
-            if self.administers(&session).await? == Some(true) {
-                return Ok(Standing::Held(Owner::Ours));
-            }
-        }
-        let (name, password) = self.minted()?;
-        if !known_to_all(&name, &password) {
-            if let Some(session) = self.signed_in_as(&name, &password).await? {
-                let administers = self.administers(&session).await?.ok_or_else(|| {
-                    self.endpoint
-                        .refused("Calibre-Web-Automated opened a session it does not take")
-                })?;
-                if !administers {
-                    return Ok(Standing::Held(Owner::Theirs));
-                }
-                self.keep(session);
-                return Ok(Standing::Held(Owner::Ours));
-            }
-        }
-        Ok(self
-            .signed_in_as(PUBLISHED_NAME, PUBLISHED_PASSWORD)
-            .await?
-            .map_or(Standing::Held(Owner::Theirs), Standing::Open))
+    /// Whether `account` administers Calibre-Web-Automated, on a new session each time: one opened
+    /// before its password was changed outlives that change, and says nothing of the password held
+    /// now.
+    async fn is_administrator(&self, account: &Account) -> Result<bool, Failure> {
+        self.session.end().await;
+        let session = self.session_of(account, None).await?;
+        self.administers(&session).await?.ok_or_else(|| {
+            self.endpoint
+                .refused_itself("Calibre-Web-Automated opened a session it does not take")
+        })
     }
 
-    /// Rename the administrator signed in on `session` and give it `password`, in the one
+    /// Who holds Calibre-Web-Automated, with the published administrator's session where
+    /// nobody does.
+    async fn standing(&self, account: &Account) -> Result<Standing, Failure> {
+        if !known_to_all(account) {
+            match self.is_administrator(account).await {
+                Ok(true) => return Ok(Standing::Held(Owner::Ours)),
+                Ok(false) => return Ok(Standing::Held(Owner::Theirs)),
+                Err(failure) if failure.is_unauthorised() => {}
+                Err(failure) => return Err(failure),
+            }
+        }
+        match self.signing_in(&known()).await {
+            Ok(session) => Ok(Standing::Open(session)),
+            Err(failure) if failure.is_unauthorised() => Ok(Standing::Held(Owner::Theirs)),
+            Err(failure) => Err(failure),
+        }
+    }
+
+    /// Give the administrator signed in on `session` the name and password of `account`, in the one
     /// change its profile makes, then tick again the views that change took away.
-    async fn renamed(&self, session: &str, name: &str, password: &str) -> Result<(), Failure> {
+    async fn renamed(&self, session: &str, account: &Account) -> Result<(), Failure> {
         let before = self.published(session).await?;
         let signed_in = |form| Carried {
             form,
@@ -195,18 +233,19 @@ impl CalibreWebAutomated {
             .await?;
         self.endpoint.expect_success(&page)?;
         let mut fields = form::fields(&page.body, PROFILE_FORM).ok_or_else(|| {
-            self.endpoint
-                .refused("Calibre-Web-Automated's profile page carries no form to change it with")
+            self.endpoint.refused_itself(
+                "Calibre-Web-Automated's profile page carries no form to change it with",
+            )
         })?;
         let token = form::value(&fields, CSRF).ok_or_else(|| {
             self.endpoint
-                .refused("Calibre-Web-Automated's profile form carries no token")
+                .refused_itself("Calibre-Web-Automated's profile form carries no token")
         })?;
         for (field, value) in &mut fields {
             if field == "name" {
-                name.clone_into(value);
+                account.username.clone_into(value);
             } else if field == "password" {
-                password.clone_into(value);
+                account.password.clone_into(value);
             }
         }
         let posted: Vec<(&str, &str)> = fields
@@ -215,25 +254,17 @@ impl CalibreWebAutomated {
             .collect();
         let answer = self
             .endpoint
-            .send(&self.request(
+            .hand(&self.request(
                 Method::Post,
                 PROFILE,
                 signed_in(Some(form_encoded(&posted))),
             ))
             .await?;
-        if !answer.is_success() {
-            return Err(self.unsaid(&answer));
-        }
+        self.endpoint.expect_success(&answer)?;
         if let Some(said) = form::refusal(&answer.body) {
-            let said = if said.contains(name) || said.contains(password) {
-                WITHHELD.to_owned()
-            } else {
-                said
-            };
-            return Err(self.endpoint.refused(&format!(
-                "Calibre-Web-Automated would not take the administrator lemonfiber minted: {said}"
-            )));
+            return Err(self.endpoint.refused_for(NOT_TAKEN, &said, REASONS));
         }
+        self.signing.given(&presenting(account));
         let pk = before.id.to_string();
         for view in taken(before.sidebar_view, shown(&fields)) {
             let asked = form_encoded(&[
@@ -262,38 +293,39 @@ impl CalibreWebAutomated {
 #[async_trait]
 impl Ownership for CalibreWebAutomated {
     async fn owner(&self) -> Result<Owner, Failure> {
-        Ok(match self.standing().await? {
+        Ok(match self.standing(&self.minted()?).await? {
             Standing::Open(_) => Owner::Open,
             Standing::Held(owner) => owner,
         })
     }
 
     async fn claim(&self) -> Result<Claim, Failure> {
-        let session = match self.standing().await? {
+        let account = self.minted()?;
+        let session = match self.standing(&account).await? {
             Standing::Open(session) => session,
             Standing::Held(owner) => return Ok(Claim::Held(owner)),
         };
-        let (name, password) = self.minted()?;
-        if known_to_all(&name, &password) {
-            return Err(self.endpoint.refused(
+        if known_to_all(&account) {
+            return Err(self.endpoint.refused_itself(
                 "the administrator to claim Calibre-Web-Automated with is the one its project publishes",
             ));
         }
-        self.renamed(&session, &name, &password).await?;
-        let session = self.signed_in_as(&name, &password).await?.ok_or_else(|| {
-            self.endpoint.refused(
-                "Calibre-Web-Automated took the administrator lemonfiber minted and does not sign it in",
-            )
+        self.renamed(&session, &account).await?;
+        self.session_of(&account, None).await.map_err(|failure| {
+            if failure.is_unauthorised() {
+                self.endpoint.refused_itself(NOT_SIGNED_IN)
+            } else {
+                failure
+            }
         })?;
-        self.keep(session);
         Ok(Claim::Held(Owner::Ours))
     }
 
     async fn claimed_by(&self) -> Result<Option<String>, Failure> {
-        Err(Self::unsupported(CLAIMED_ITSELF))
+        Err(Failure::withheld())
     }
 
     async fn opt_out(&self) -> Result<Vec<Unheld>, Failure> {
-        Err(Self::unsupported(CLAIMED_ITSELF))
+        Err(Failure::withheld())
     }
 }

@@ -15,14 +15,8 @@ use lemonfiber_ports::service::{
 use serde::Deserialize;
 
 use super::form::unescaped;
+use super::withholding::NO_MEMBERS;
 use super::{signed_out, CalibreWebAutomated, SIGNED_IN};
-
-const NO_MEMBERS: &str =
-    "Calibre-Web-Automated speaks for none of the household's accounts, so nothing is asked for one";
-
-const NO_DEVICES: &str = "Calibre-Web-Automated opens and ends no device's session for lemonfiber";
-
-const NO_PLAYING: &str = "Calibre-Web-Automated plays nothing: what it holds is read";
 
 const BOOKS: &str = "/ajax/listbooks";
 
@@ -160,7 +154,7 @@ impl CalibreWebAutomated {
         if !fetched.is_success() {
             return Err(self
                 .endpoint
-                .refused("Calibre-Web-Automated would not answer the cover"));
+                .refused_itself("Calibre-Web-Automated would not answer the cover"));
         }
         let served = fetched.header("content-type").map(str::to_owned);
         Ok(fetched
@@ -205,7 +199,7 @@ impl CalibreWebAutomated {
 #[async_trait]
 impl Screening for CalibreWebAutomated {
     async fn signed_in(&self, _member: &str, _device: &str) -> Result<Option<String>, Failure> {
-        Err(Self::unsupported(NO_MEMBERS))
+        Err(Failure::withheld())
     }
 
     async fn title(&self, member: Option<&str>, id: &str) -> Result<Option<ItemDetail>, Failure> {
@@ -216,19 +210,19 @@ impl Screening for CalibreWebAutomated {
     }
 
     async fn part_way(&self, _member: &str, _most: u32) -> Result<Vec<ItemProgress>, Failure> {
-        Err(Self::unsupported(NO_MEMBERS))
+        Err(Failure::withheld())
     }
 
     async fn progressed(&self, _member: &str, _id: &str, _how_far: &HowFar) -> Result<(), Failure> {
-        Err(Self::unsupported(NO_MEMBERS))
+        Err(Failure::withheld())
     }
 
     async fn sign_out(&self, _device: &str) -> Result<(), Failure> {
-        Err(Self::unsupported(NO_DEVICES))
+        Err(Failure::withheld())
     }
 
     async fn approve_code(&self, _member: &str, _code: &str) -> Result<bool, Failure> {
-        Err(Self::unsupported(NO_DEVICES))
+        Err(Failure::withheld())
     }
 
     async fn picture(
@@ -254,17 +248,17 @@ impl Screening for CalibreWebAutomated {
     }
 
     async fn playing(&self, _member: Option<&str>) -> Result<Vec<Playback>, Failure> {
-        Err(Self::unsupported(NO_PLAYING))
+        Err(Failure::withheld())
     }
 }
 
 #[async_trait]
 impl Reporting for CalibreWebAutomated {
     async fn sessions(&self) -> Result<Vec<Streaming>, Failure> {
-        Err(Self::unsupported(NO_PLAYING))
+        Err(Failure::withheld())
     }
 
     async fn played(&self, _since: Instant, _most: u32) -> Result<Option<Vec<Played>>, Failure> {
-        Err(Self::unsupported(NO_PLAYING))
+        Err(Failure::withheld())
     }
 }
