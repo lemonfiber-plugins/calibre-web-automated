@@ -543,11 +543,9 @@ async fn an_account_is_presented_as_it_is_spelled() {
         assert_eq!(theirs.owner().await.ok(), Some(Owner::Ours));
         let signed = http.sent_to(Method::Post, "/login");
         let fields = signed.first().map(form_of).unwrap_or_default();
-        for (name, value) in [
-            ("username", account.username),
-            ("password", account.password),
-        ] {
-            assert!(fields.contains(&(name.to_owned(), value)), "{name}");
-        }
+        let named = fields.contains(&("username".to_owned(), account.username));
+        let proven = fields.contains(&("password".to_owned(), account.password));
+        assert!(named);
+        assert!(proven);
     }
 }
