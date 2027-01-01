@@ -1,10 +1,14 @@
+use std::sync::Arc;
+
+use lemonfiber_adapter_kit::credential::Account;
 use lemonfiber_ports::http::Method;
 use lemonfiber_ports::service::{Claim, Library as _, Owner, Ownership as _};
 
 use super::super::owning::{shown, taken};
 use super::{
-    answer, calibre, form_of, header, login_page, page, refused_saying, scripted, signed_in_as,
-    wrong_password, Script, PASSWORD, USERNAME,
+    administering, answer, calibre, form_of, header, login_page, page, refused_saying, scripted,
+    sent_to_sign_in, signed_in_as, signing_in, wrong_password, CalibreWebAutomated, Script, BASE,
+    PASSWORD, USERNAME,
 };
 
 const PROFILE: &str = r#"<form role="form" method="POST"><input type="hidden" name="csrf_token" value="the-profile-token"><input type="text" name="name" value="admin"><input type="email" name="email" value="admin@example.org"><input type="password" name="password" value=""><input type="checkbox" name="show_16" checked><input type="checkbox" name="show_2" checked><input type="checkbox" name="Show_detail_random" checked><select name="locale"><option value="en" selected>English</option></select></form>"#;
@@ -27,6 +31,7 @@ fn published(minted: Vec<lemonfiber_ports::http::Response>, rest: Script) -> Scr
         (Method::Post, "/login", None, minted),
     ];
     routes.extend(rest);
+    routes.push(administering());
     routes
 }
 
@@ -230,5 +235,80 @@ async fn a_claim_it_cannot_make_is_refused() {
     ] {
         let http = scripted(published(vec![wrong_password()], rest));
         assert!(refused_saying(calibre(&http).claim().await, said), "{said}");
+    }
+}
+
+/// A Calibre-Web-Automated that signs the account in and answers its list of accounts so.
+fn listing(answers: Vec<lemonfiber_ports::http::Response>) -> Script {
+    vec![(Method::Get, "/ajax/listusers", None, answers)]
+}
+
+#[tokio::test]
+async fn only_an_account_that_administers_it_is_ours() {
+    let http = signing_in(listing(vec![answer(403, &[], "<html>Error 403</html>")]));
+    let calibre = calibre(&http);
+    assert_eq!(calibre.owner().await.ok(), Some(Owner::Theirs));
+    assert_eq!(calibre.claim().await.ok(), Some(Claim::Held(Owner::Theirs)));
+    assert!(http.sent_to(Method::Post, "/me").is_empty());
+}
+
+#[tokio::test]
+async fn a_session_opened_and_not_taken_is_refused_and_never_ours() {
+    let http = signing_in(listing(vec![sent_to_sign_in()]));
+    assert!(refused_saying(
+        calibre(&http).owner().await,
+        "opened a session it does not take"
+    ));
+}
+
+#[tokio::test]
+async fn the_published_administrator_given_as_an_account_holds_it_for_nobody() {
+    for name in ["admin", "Admin"] {
+        let http = scripted(published(Vec::new(), Vec::new()));
+        let calibre = CalibreWebAutomated::new(
+            http.clone(),
+            BASE,
+            Arc::new(Account {
+                username: name.to_owned(),
+                password: "admin123".to_owned(),
+            }),
+        );
+        assert_eq!(calibre.owner().await.ok(), Some(Owner::Open), "{name}");
+        assert!(refused_saying(
+            calibre.claim().await,
+            "the one its project publishes"
+        ));
+        assert!(http.sent_to(Method::Post, "/me").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn no_refusal_repeats_the_account_calibre_web_said_back() {
+    let echo = format!("no such account {USERNAME} with {PASSWORD}");
+    let signing = scripted(vec![
+        (Method::Get, "/login", None, vec![super::login_page()]),
+        (Method::Post, "/login", None, vec![answer(400, &[], &echo)]),
+    ]);
+    let said = format!("{:?}", calibre(&signing).owner().await);
+    assert!(said.contains("HTTP 400"), "{said}");
+    assert!(!said.contains(USERNAME) && !said.contains(PASSWORD));
+    for (changed, expected) in [
+        (answer(400, &[], &echo), "HTTP 400"),
+        (
+            page(&format!(r#"<div class="alert alert-danger">{echo}</div>"#)),
+            "not repeated here",
+        ),
+    ] {
+        let claiming = scripted(published(
+            vec![wrong_password()],
+            vec![
+                (Method::Get, "/ajax/listusers", None, vec![page(USERS)]),
+                (Method::Get, "/me", None, vec![page(PROFILE)]),
+                (Method::Post, "/me", None, vec![changed]),
+            ],
+        ));
+        let said = format!("{:?}", calibre(&claiming).claim().await);
+        assert!(said.contains(expected), "{said}");
+        assert!(!said.contains(USERNAME) && !said.contains(PASSWORD));
     }
 }
